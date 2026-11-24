@@ -65,45 +65,157 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 /// <--- your code here --->
 
-/*
-    // OPTIONAL: Uncomment this block to include your kernel implementation
-    // from Lab 4 for easy comparison.
+namespace matmul_l1_reg {
 
-    ////////////////////////////////////////////////////////////////////////////////
-    // GPU Implementation with Reuse in L1/Shmem and Registers (Baseline from Lab 4)
+const int TILE_SIZE = 64;
+const int MTILE_SIZE = 4;
+    
+__global__ void matmul_l1_reg(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    float const *a,
+    float const *b,
+    float *c) {
+    // (m,p)x(p,n)
+    
+    // 
+    // for bx in range(): for by in range():
+    __shared__ float a_tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float b_tile[TILE_SIZE][TILE_SIZE];
 
-    #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your
-   Lab 4 kernel!
+    int j_base = blockIdx.x*TILE_SIZE;
+    int i_base = blockIdx.y*TILE_SIZE;
+    
+    int ty = threadIdx.y;
+    int tx = threadIdx.x;
 
-    namespace matmul_l1_reg {
+    int ty_base = ty*MTILE_SIZE;
+    int tx_base = tx*MTILE_SIZE;
+    
+    // compute
+    float sum[MTILE_SIZE][MTILE_SIZE] = {};
 
-    __global__ void matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your GPU code here
-    }
+    for (int k_base = 0; k_base < size_k; k_base += TILE_SIZE) {
+        #pragma unroll
+        for (int my = 0; my < MTILE_SIZE; ++my) {
+            #pragma unroll
+            for (int mx = 0; mx < MTILE_SIZE; ++mx) {
+                
+                // load tiles, each (ty,tx) loads microtile instead of 1 elt
+                if (i_base + ty_base + my < size_i && k_base + tx_base + mx < size_k) {
+                    a_tile[ty_base + my][tx_base + mx] = a[(i_base + ty_base + my)*size_k + (k_base + tx_base + mx)]; // a[i_base+ty+my][k_base+tx+mx]
+                } else {
+                    a_tile[ty_base + my][tx_base + mx] = 0.0f;
+                }
+        
+                if (k_base + ty_base + my < size_k && j_base + tx_base + mx < size_j) {
+                    b_tile[ty_base + my][tx_base + mx] = b[(k_base + ty_base + my)*size_j + (j_base + tx_base + mx)]; // b[k_base+ty][j_base+tx]
+                } else {
+                    b_tile[ty_base + my][tx_base + mx] = 0.0f;
+                }
+            }
+        } // end my, mx
+         
+        __syncthreads();
 
-    void launch_matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your CPU code here
-    }
+        #pragma unroll
+        for (int my = 0; my < MTILE_SIZE; ++my) {
+            #pragma unroll
+            for (int mx = 0; mx < MTILE_SIZE; ++mx) {
 
-    } // namespace matmul_l1_reg
-*/
+                // compute microtile
+                for (int k = 0; k < TILE_SIZE; ++k) {
+                    sum[my][mx] = fmaf(a_tile[ty_base + my][k], b_tile[k][tx_base + mx], sum[my][mx]); // c[i_base+ty][j_base+tx] += a[ty][k]*b[k][tx]
+                }
+            }
+        } // end my, mx
+        
+        
+        __syncthreads();
+    } // end k_base 
+
+    #pragma unroll
+    for (int my = 0; my < MTILE_SIZE; ++my) {
+        #pragma unroll
+        for (int mx = 0; mx < MTILE_SIZE; ++mx) {
+
+            if (i_base + ty_base + my < size_i && j_base + tx_base + mx < size_j) {
+                c[(i_base + ty_base + my)*size_j + (j_base + tx_base + mx)] = sum[my][mx];
+            }
+        }
+    } // end my, mx
+} // end matmul_l1_reg
+
+void launch_matmul_l1_reg(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    float const *a,
+    float const *b,
+    float *c) {
+
+    
+    dim3 block_size(TILE_SIZE / MTILE_SIZE, TILE_SIZE / MTILE_SIZE);
+
+    dim3 num_blocks((size_j + TILE_SIZE - 1) / TILE_SIZE,
+                    (size_i + TILE_SIZE - 1) / TILE_SIZE); // ceil(size_i/TILE_SIZE)
+                
+    matmul_l1_reg<<<num_blocks, block_size>>>(size_i, size_j, size_k, a, b, c);
+}
+
+}; // namespace matmul_l1_reg
 
 ////////////////////////////////////////////////////////////////////////////////
 // Optimized GPU Implementation
 
 namespace matmul_improved {
+
+const int TILE_SIZE = 64;
+const int MTILE_SIZE = 4;
+constexpr int VEC_WORDS = MTILE_SIZE;
+
+
+
+#include <stdint.h>
+#include <stddef.h>
+
+template <int V>
+__device__ __forceinline__
+void load_vec(float* dst, const float* src,
+              int row, int col, int rows, int cols) {
+    static_assert(V == 1 || V == 2 || V == 4);
+
+    if (row < rows && col + V <= cols) {
+        const float* p = src + size_t(row) * cols + col;
+
+        if (reinterpret_cast<uintptr_t>(p) % (V * 4) == 0) {
+            if constexpr (V == 4) {
+                float4 x = *reinterpret_cast<const float4*>(p);
+                dst[0] = x.x;
+                dst[1] = x.y;
+                dst[2] = x.z;
+                dst[3] = x.w;
+            } else if constexpr (V == 2) {
+                float2 x = *reinterpret_cast<const float2*>(p);
+                dst[0] = x.x;
+                dst[1] = x.y;
+            } else {
+                dst[0] = p[0];
+            }
+            return;
+        }
+    }
+
+    // Boundary or unaligned fallback
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        dst[v] = (row < rows && col + v < cols)
+            ? src[size_t(row) * cols + col + v]
+            : 0.0f;
+    }
+}
+
 
 __global__ void matmul_improved(
     int32_t size_i,
@@ -112,7 +224,79 @@ __global__ void matmul_improved(
     float const *a, /* pointer to GPU memory */
     float const *b, /* pointer to GPU memory */
     float *c /* pointer to GPU memory */) {
-    /* TODO: your GPU code here */
+    // (m,p)x(p,n)
+    
+    // 
+    // for bx in range(): for by in range():
+    __shared__ float a_tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float b_tile[TILE_SIZE][TILE_SIZE];
+
+    int j_base = blockIdx.x*TILE_SIZE;
+    int i_base = blockIdx.y*TILE_SIZE;
+    
+    int ty = threadIdx.y;
+    int tx = threadIdx.x;
+    int tid = ty*blockDim.x + tx; 
+    int n_threads = blockDim.x*blockDim.y;
+
+    int ty_base = ty*MTILE_SIZE; // local coords
+    int tx_base = tx*MTILE_SIZE;
+    
+    // compute
+    float sum[MTILE_SIZE][MTILE_SIZE] = {};
+
+    for (int k_base = 0; k_base < size_k; k_base += TILE_SIZE) {
+        
+        for (int idx = tid*VEC_WORDS; idx < TILE_SIZE*TILE_SIZE; idx += n_threads*VEC_WORDS) {
+            // Loads 16x16=256, 256x4 elts = 1024, 1024/cols = 16 rows out of 64
+            
+            int row = idx / TILE_SIZE; // local coord
+            int col = idx % TILE_SIZE;
+            
+            // load a_tile[row][col] = a[i_base+row][k_base + col]
+            load_vec<VEC_WORDS>(
+                &a_tile[row][col],
+                a,
+                i_base + row, k_base + col,
+                size_i, size_k
+            );
+
+            // load b_tile[row][col] = b[k_base+row][j_base+col]
+            load_vec<VEC_WORDS>(
+                &b_tile[row][col],
+                b,
+                k_base + row, j_base + col,
+                size_k, size_j
+            );
+        }
+        __syncthreads();
+
+
+        for (int k = 0; k < TILE_SIZE; ++k) {
+            for (int my = 0; my < MTILE_SIZE; ++my) {
+                for (int mx = 0; mx < MTILE_SIZE; ++mx) {
+                    
+                    sum[my][mx] = fmaf(a_tile[ty_base + my][k], b_tile[k][tx_base + mx], sum[my][mx]); // c[i_base+ty][j_base+tx] += a[ty][k]*b[k][tx]
+                }
+            }
+        }
+        
+        
+        __syncthreads();
+    } // end k_base 
+
+    #pragma unroll
+    for (int my = 0; my < MTILE_SIZE; ++my) {
+        #pragma unroll
+        for (int mx = 0; mx < MTILE_SIZE; ++mx) {
+
+            if (i_base + ty_base + my < size_i && j_base + tx_base + mx < size_j) {
+                c[(i_base + ty_base + my)*size_j + (j_base + tx_base + mx)] = sum[my][mx];
+            }
+        }
+    } // end my, mx
+
+
 }
 
 void launch_matmul_improved(
@@ -122,7 +306,13 @@ void launch_matmul_improved(
     float const *a, /* pointer to GPU memory */
     float const *b, /* pointer to GPU memory */
     float *c /* pointer to GPU memory */) {
-    /* TODO: your CPU code here */
+
+    dim3 block_size(TILE_SIZE / MTILE_SIZE, TILE_SIZE / MTILE_SIZE);
+
+    dim3 num_blocks((size_j + TILE_SIZE - 1) / TILE_SIZE,
+                    (size_i + TILE_SIZE - 1) / TILE_SIZE); // ceil(size_i/TILE_SIZE)
+                
+    matmul_improved<<<num_blocks, block_size>>>(size_i, size_j, size_k, a, b, c);
 }
 
 }; // namespace matmul_improved
