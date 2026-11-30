@@ -175,7 +175,7 @@ const int TILE_SIZE = 64;
 const int MTILE_SIZE = 4;
 constexpr int VEC_WORDS = MTILE_SIZE;
 
-
+const int BLK_GROUP_SIZE = 4;
 
 #include <stdint.h>
 #include <stddef.h>
@@ -231,8 +231,27 @@ __global__ void matmul_improved(
     __shared__ float a_tile[TILE_SIZE][TILE_SIZE];
     __shared__ float b_tile[TILE_SIZE][TILE_SIZE];
 
-    int j_base = blockIdx.x*TILE_SIZE;
-    int i_base = blockIdx.y*TILE_SIZE;
+
+    // idea bash
+    // - 2-layer row/col, use offsets
+    // - multiple modding
+    int bid = blockIdx.y*gridDim.x + blockIdx.x;
+
+    int group_id = bid / (BLK_GROUP_SIZE*BLK_GROUP_SIZE);
+    int delta = bid - group_id*(BLK_GROUP_SIZE*BLK_GROUP_SIZE);
+
+    int row_group = group_id / (gridDim.x / BLK_GROUP_SIZE);
+    int col_group = group_id % (gridDim.x / BLK_GROUP_SIZE);
+    int dr = delta / BLK_GROUP_SIZE;
+    int dc = delta % BLK_GROUP_SIZE;
+    int by = row_group*BLK_GROUP_SIZE + dr;
+    int bx = col_group*BLK_GROUP_SIZE + dc;
+
+    // int by = blockIdx.y;
+    // int bx = blockIdx.x;`
+
+    int j_base = bx*TILE_SIZE;
+    int i_base = by*TILE_SIZE;
     
     int ty = threadIdx.y;
     int tx = threadIdx.x;
