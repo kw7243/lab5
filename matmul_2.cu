@@ -173,7 +173,7 @@ namespace matmul_improved {
 
 const int TILE_SIZE = 64;
 const int MTILE_SIZE = 4;
-constexpr int VEC_WORDS = MTILE_SIZE;
+const int VEC_WORDS = 4;
 
 const int BLK_GROUP_SIZE = 4;
 
@@ -216,7 +216,93 @@ void load_vec(float* dst, const float* src,
     }
 }
 
+__device__ __forceinline__ void async_load_tiles(
+    float a_tile[][TILE_SIZE],
+    float b_tile[][TILE_SIZE],
+    const float* a, const float* b,
+    int i_base, int j_base, int k_base,
+    int32_t size_i, int32_t size_j, int32_t size_k) {
 
+    int ty = threadIdx.y;
+    int tx = threadIdx.x;
+    int tid = ty*blockDim.x + tx;
+    int n_threads = blockDim.x*blockDim.y;
+
+    // Load global --> shared
+    for (int idx = tid*VEC_WORDS; idx < TILE_SIZE*TILE_SIZE; idx += n_threads*VEC_WORDS) {
+        // Loads 16x16=256, 256x4 elts = 1024,
+        // 1024/cols = 16 rows out of 64
+        int row = idx / TILE_SIZE; // local coord
+        int col = idx % TILE_SIZE;
+
+        // load a_tile[row][col] = a[i_base+row][k_base+col]
+        int a_row = i_base + row;
+        int a_col = k_base + col;
+
+        if (a_row < size_i && a_col + VEC_WORDS <= size_k) {
+            cp_async4(
+                &a_tile[row][col],
+                &a[size_t(a_row)*size_k + a_col]
+            );
+        } else {
+            // Boundary fallback
+            #pragma unroll
+            for (int v = 0; v < VEC_WORDS; ++v) {
+                a_tile[row][col + v] =
+                    (a_row < size_i && a_col + v < size_k)
+                    ? a[size_t(a_row)*size_k + a_col + v]
+                    : 0.0f;
+            }
+        }
+
+        // load b_tile[row][col] = b[k_base+row][j_base+col]
+        int b_row = k_base + row;
+        int b_col = j_base + col;
+
+        if (b_row < size_k && b_col + VEC_WORDS <= size_j) {
+            cp_async4(
+                &b_tile[row][col],
+                &b[size_t(b_row)*size_j + b_col]
+            );
+        } else {
+            // Boundary fallback
+            #pragma unroll
+            for (int v = 0; v < VEC_WORDS; ++v) {
+                b_tile[row][col + v] =
+                    (b_row < size_k && b_col + v < size_j)
+                    ? b[size_t(b_row)*size_j + b_col + v]
+                    : 0.0f;
+            }
+        }
+
+    } // end idx
+} // end async_load_tiles
+
+
+
+__device__ __forceinline__ void compute(
+    const float a_tile[][TILE_SIZE],
+    const float b_tile[][TILE_SIZE],
+    float (&sum)[MTILE_SIZE][MTILE_SIZE]) {
+
+    int ty_base = threadIdx.y*MTILE_SIZE;
+    int tx_base = threadIdx.x*MTILE_SIZE;
+
+    // fma
+    for (int k = 0; k < TILE_SIZE; ++k) {
+        #pragma unroll
+        for (int my = 0; my < MTILE_SIZE; ++my) {
+            #pragma unroll
+            for (int mx = 0; mx < MTILE_SIZE; ++mx) {
+                sum[my][mx] = fmaf(
+                    a_tile[ty_base + my][k],
+                    b_tile[k][tx_base + mx],
+                    sum[my][mx]
+                );
+            } // end mx
+        } // end my
+    } // end k
+}
 __global__ void matmul_improved(
     int32_t size_i,
     int32_t size_j,
@@ -224,98 +310,119 @@ __global__ void matmul_improved(
     float const *a, /* pointer to GPU memory */
     float const *b, /* pointer to GPU memory */
     float *c /* pointer to GPU memory */) {
+
     // (m,p)x(p,n)
-    
-    // 
-    // for bx in range(): for by in range():
-    __shared__ float a_tile[TILE_SIZE][TILE_SIZE];
-    __shared__ float b_tile[TILE_SIZE][TILE_SIZE];
 
-
-    // idea bash
-    // - 2-layer row/col, use offsets
-    // - multiple modding
+    // Block scheduling
     int bid = blockIdx.y*gridDim.x + blockIdx.x;
 
-    int group_id = bid / (BLK_GROUP_SIZE*BLK_GROUP_SIZE);
-    int delta = bid - group_id*(BLK_GROUP_SIZE*BLK_GROUP_SIZE);
+    int bx, by;
 
-    int row_group = group_id / (gridDim.x / BLK_GROUP_SIZE);
-    int col_group = group_id % (gridDim.x / BLK_GROUP_SIZE);
-    int dr = delta / BLK_GROUP_SIZE;
-    int dc = delta % BLK_GROUP_SIZE;
-    int by = row_group*BLK_GROUP_SIZE + dr;
-    int bx = col_group*BLK_GROUP_SIZE + dc;
+    if (gridDim.x % BLK_GROUP_SIZE == 0 &&
+        gridDim.y % BLK_GROUP_SIZE == 0) {
+
+        int group_id = bid / (BLK_GROUP_SIZE*BLK_GROUP_SIZE);
+        int delta = bid - group_id*(BLK_GROUP_SIZE*BLK_GROUP_SIZE);
+
+        int row_group = group_id / (gridDim.x / BLK_GROUP_SIZE);
+        int col_group = group_id % (gridDim.x / BLK_GROUP_SIZE);
+        int dr = delta / BLK_GROUP_SIZE;
+        int dc = delta % BLK_GROUP_SIZE;
+        by = row_group*BLK_GROUP_SIZE + dr;
+        bx = col_group*BLK_GROUP_SIZE + dc;
+
+    } else {
+        by = blockIdx.y;
+        bx = blockIdx.x;
+    }
 
     // int by = blockIdx.y;
-    // int bx = blockIdx.x;`
+    // int bx = blockIdx.x;
 
     int j_base = bx*TILE_SIZE;
     int i_base = by*TILE_SIZE;
-    
+
     int ty = threadIdx.y;
     int tx = threadIdx.x;
-    int tid = ty*blockDim.x + tx; 
-    int n_threads = blockDim.x*blockDim.y;
 
     int ty_base = ty*MTILE_SIZE; // local coords
     int tx_base = tx*MTILE_SIZE;
-    
+
     // compute
     float sum[MTILE_SIZE][MTILE_SIZE] = {};
 
-    for (int k_base = 0; k_base < size_k; k_base += TILE_SIZE) {
-        
-        for (int idx = tid*VEC_WORDS; idx < TILE_SIZE*TILE_SIZE; idx += n_threads*VEC_WORDS) {
-            // Loads 16x16=256, 256x4 elts = 1024, 1024/cols = 16 rows out of 64
-            
-            int row = idx / TILE_SIZE; // local coord
-            int col = idx % TILE_SIZE;
-            
-            // load a_tile[row][col] = a[i_base+row][k_base + col]
-            load_vec<VEC_WORDS>(
-                &a_tile[row][col],
-                a,
-                i_base + row, k_base + col,
-                size_i, size_k
-            );
+    // -- Async loads --
+    // double buffer
+    extern __shared__ __align__(16) float shared_tile[];
 
-            // load b_tile[row][col] = b[k_base+row][j_base+col]
-            load_vec<VEC_WORDS>(
-                &b_tile[row][col],
-                b,
-                k_base + row, j_base + col,
-                size_k, size_j
+    float (*a_tile)[TILE_SIZE][TILE_SIZE] =
+        reinterpret_cast<float (*)[TILE_SIZE][TILE_SIZE]>(
+            shared_tile
+        );
+
+    float (*b_tile)[TILE_SIZE][TILE_SIZE] =
+        reinterpret_cast<float (*)[TILE_SIZE][TILE_SIZE]>(
+            shared_tile + 2*TILE_SIZE*TILE_SIZE
+        );
+
+    int num_tiles = (size_k + TILE_SIZE - 1) / TILE_SIZE;
+
+    // load tile0
+    if (num_tiles > 0) {
+        async_load_tiles(
+            a_tile[0], b_tile[0],
+            a, b,
+            i_base, j_base, 0,
+            size_i, size_j, size_k
+        );
+
+        async_commit_group();
+        async_wait_pending<0>();
+        __syncthreads();
+    }
+
+    // Compute iteration t tilextile, load t+1
+    for (int t = 0; t < num_tiles; ++t) {
+        int curr = t % 2;
+        int next = 1 - curr;
+
+        // Load global --> shared for t+1 (next)
+        if (t + 1 < num_tiles) {
+            async_load_tiles(
+                a_tile[next], b_tile[next],
+                a, b,
+                i_base, j_base, (t + 1)*TILE_SIZE,
+                size_i, size_j, size_k
             );
+            async_commit_group();
         }
+
+        // compute with curr
+        compute(a_tile[curr], b_tile[curr], sum);
+
+        // wait for per-thread async_cp to finish
+        if (t + 1 < num_tiles) {
+            async_wait_pending<0>();
+        }
+
+        // wait for all threads to finish
         __syncthreads();
 
-
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            for (int my = 0; my < MTILE_SIZE; ++my) {
-                for (int mx = 0; mx < MTILE_SIZE; ++mx) {
-                    
-                    sum[my][mx] = fmaf(a_tile[ty_base + my][k], b_tile[k][tx_base + mx], sum[my][mx]); // c[i_base+ty][j_base+tx] += a[ty][k]*b[k][tx]
-                }
-            }
-        }
-        
-        
-        __syncthreads();
-    } // end k_base 
+    } // end t
 
     #pragma unroll
     for (int my = 0; my < MTILE_SIZE; ++my) {
         #pragma unroll
         for (int mx = 0; mx < MTILE_SIZE; ++mx) {
 
-            if (i_base + ty_base + my < size_i && j_base + tx_base + mx < size_j) {
-                c[(i_base + ty_base + my)*size_j + (j_base + tx_base + mx)] = sum[my][mx];
+            if (i_base + ty_base + my < size_i &&
+                j_base + tx_base + mx < size_j) {
+
+                c[size_t(i_base + ty_base + my)*size_j
+                  + j_base + tx_base + mx] = sum[my][mx];
             }
         }
     } // end my, mx
-
-
 }
 
 void launch_matmul_improved(
@@ -326,12 +433,24 @@ void launch_matmul_improved(
     float const *b, /* pointer to GPU memory */
     float *c /* pointer to GPU memory */) {
 
-    dim3 block_size(TILE_SIZE / MTILE_SIZE, TILE_SIZE / MTILE_SIZE);
+    dim3 block_size(TILE_SIZE / MTILE_SIZE,
+                    TILE_SIZE / MTILE_SIZE);
 
     dim3 num_blocks((size_j + TILE_SIZE - 1) / TILE_SIZE,
-                    (size_i + TILE_SIZE - 1) / TILE_SIZE); // ceil(size_i/TILE_SIZE)
-                
-    matmul_improved<<<num_blocks, block_size>>>(size_i, size_j, size_k, a, b, c);
+                    (size_i + TILE_SIZE - 1) / TILE_SIZE);
+
+    constexpr int SHARED_BYTES =
+        4*TILE_SIZE*TILE_SIZE*sizeof(float);
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        matmul_improved,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        SHARED_BYTES
+    ));
+
+    matmul_improved<<<num_blocks, block_size, SHARED_BYTES>>>(
+        size_i, size_j, size_k, a, b, c
+    );
 }
 
 }; // namespace matmul_improved
